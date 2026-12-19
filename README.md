@@ -1,4 +1,4 @@
-# winui-mcp-server-fix
+# winui-mcp-server
 
 针对 [winui-mcp-server](https://pypi.org/project/winui-mcp-server/) 0.3.0 的修复：解决「UIA 桌面根节点枚举被个别无响应窗口拖住 60~120 秒」导致的 `list_windows` / `discover` / `dump_tree` 等全部超时问题。
 
