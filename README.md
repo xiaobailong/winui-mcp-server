@@ -1,74 +1,422 @@
-# winui-mcp-server
+# WinUI MCP Server
 
-针对 [winui-mcp-server](https://pypi.org/project/winui-mcp-server/) 0.3.0 的修复：解决「UIA 桌面根节点枚举被个别无响应窗口拖住 60~120 秒」导致的 `list_windows` / `discover` / `dump_tree` 等全部超时问题。
+<p align="center">
+    <a href="https://pypi.org/project/winui-mcp-server">
+        <img src="https://badgen.net/pypi/v/winui-mcp-server?color=yellow" />
+    </a>
+    <a href="https://pypi.org/project/winui-mcp-server">
+    <a href="https://pypistats.org/packages/winui-mcp-server">
+        <img src="https://static.pepy.tech/badge/winui-mcp-server" />
+    </a>
+</p>
 
-## 症状
+> [中文文档](README.cn.md)
+>
+> **本仓库是 [whyb/winui_mcp_server](https://github.com/whyb/winui_mcp_server) `v0.3.0` 的 fork**，包含 UIA 桌面根枚举卡死修复（`list_windows` / `discover` / `dump_tree` 不再被无响应窗口拖满 120 秒）及 `mcp<2` 依赖固定，详见 [PATCH_NOTES.md](PATCH_NOTES.md)。
 
-- MCP 工具调用报 `MCP error -32001: Request timed out`。
-- 任何从桌面根节点（`GetRootControl().GetChildren()` / `FindAll`）出发的 UIA 查询都卡约 120 秒。
-- 按窗口句柄查询（`ElementFromHandle`）以外的常规查找全部不可用。
+An MCP (Model Context Protocol) server that enables AI agents to control **any Windows desktop application** through UI Automation. No screen coordinates needed — controls are located by their class hierarchy, names, or OCR-derived text attached directly to each control.
 
-## 根因
+## What It Does
 
-UIA 桌面根枚举会遍历所有顶层窗口的 provider。当系统中某个第三方应用的 UIA provider 无响应时（实测某网盘客户端的常驻窗口 `DuiHostWnd` / `Chrome_WidgetWin` 等，单独调 UIA 需 60~120 秒），整个根枚举被拖满超时。与杀毒/安全软件无关。
+This server exposes 26 tools that let your AI agent:
 
-验证方法：`Win32 EnumWindows` 枚举全部顶层窗口仅需约 1ms；逐个 HWND 用子进程加超时调用 `ElementFromHandle` + `FindAll(TreeScope_Subtree)`，即可定位到卡住的窗口。
+- **Discover** — explore the UIA tree of any window to find controls
+- **OCR bind** — recognize visible text and attach it to the correct UIA controls when accessible names are missing
+- **Click / Double-click / Right-click / Hover** — interact with controls by name or class
+- **Type / Send keys / Hotkeys** — keyboard input to any focused or targeted control
+- **Scroll** — scroll up/down on a control or window
+- **Read / Set values** — get or set text fields, spinboxes, checkboxes, comboboxes
+- **Wait** — wait for a control to appear or disappear (async UI)
+- **Window management** — list windows, get window state, focus, restore minimized windows
 
-## 修复内容
+Every tool returns structured JSON: `{"success": bool, "message": str, "data": dict}`.
 
-- `winui_mcp/driver.py`
-  - 新增 `_enum_top_level_windows()`：用 Win32 `EnumWindows` + `GetWindowTextW` / `GetClassNameW` / `IsWindowVisible` 枚举顶层窗口。
-  - `_find_window_by_title()`：改为 Win32 匹配标题/类名，命中后用 `auto.ControlFromHandle(hwnd)` 绑定 UIA。
-  - `_find_window_by_process()`：改为 Win32 枚举 + PID→进程名匹配，再按 HWND 绑定，避免触碰无响应窗口。
-  - `AppDriver.get_search_roots()`：改为只收集同 PID 的可见顶层窗口（`ControlFromHandle`）。
-  - `AppDriver.get_foreground_window()`：改用 `GetForegroundWindow()` + PID 判断。
-- `winui_mcp/skills_library.py`
-  - `list_windows()`：改为纯 Win32 元数据输出（class / title / pid / process_name / handle），不再触发任何 UIA 根枚举。
+## Prerequisites
 
-修复后：`list_windows` 约 0.02s，`discover` / `dump_tree` 约 0.2s（原来均超过 120s 超时）。
+- **Windows 10/11**
+- **Python 3.10+**
+- **[uv](https://docs.astral.sh/uv/)** — fast Python package manager (`pip install uv`)
+- **Bundled PP-OCRv6 tiny models** — OCR runs locally through ONNX Runtime and OpenCV; no model download or cloud service is required
 
-## 文件说明
+## Setup
 
-- `winui_mcp/driver.py`、`winui_mcp/skills_library.py`：修补后的完整文件（基于 winui-mcp-server 0.3.0，MIT）。
-- `patches/winui-mcp-server-0.3.0-root-enum-fix.patch`：相对 0.3.0 原版的 unified diff。
-- `apply.ps1`：把修补后的两个文件复制到 uv tool 安装目录。
+### Install uv (if not already installed)
 
-## 安装与部署
-
-```powershell
-# 1) 安装（注意：必须固定 mcp<2，mcp 2.x 移除了 FastMCP；该包提供的可执行文件名为 winui-mcp）
-uv tool install --force --with "mcp<2" winui-mcp-server
-
-# 2) 应用修补
-pwsh -File .\apply.ps1
+```bash
+pip install uv
 ```
 
-MCP 配置（`~/.codebuddy/mcp.json`）：
+### Install the package
+
+```bash
+git clone https://github.com/whyb/winui_mcp_server.git
+cd winui_mcp_server
+
+uv sync
+```
+
+Or install directly from PyPI (once published):
+
+```bash
+uv tool install winui-mcp-server
+```
+
+## Install as MCP Server
+
+The server runs via **stdio** transport. Below are configuration instructions for every major agent client.
+
+---
+
+### Claude Code
+
+Add to your project's `.claude/settings.json` or global `~/.claude/settings.json`:
 
 ```json
 {
   "mcpServers": {
     "winui": {
-      "type": "stdio",
-      "command": "C:/Users/<you>/.local/bin/winui-mcp.exe",
-      "args": []
+      "command": "uvx",
+      "args": ["winui-mcp-server"]
     }
   }
 }
 ```
 
-注意：
-- `command` 请使用**正斜杠**路径（部分 IDE 的 MCP 启动器会吞掉反斜杠，导致 `C:Users...` 找不到命令）。
-- 文档里的 `uvx winui-mcp-server` 在 0.3.0 不可用，包只提供 `winui-mcp(.exe)`；也可用 `uvx --from winui-mcp-server winui-mcp`（同样需 `--with "mcp<2"`）。
-- 修改后需重连（Reconnect）MCP 或重启 IDE 才会加载新代码。
+Restart Claude Code. The `winui` tools will appear in your tool list.
 
-## 还原
+---
 
-```powershell
-uv tool install --force --with "mcp<2" winui-mcp-server
+### Codex (OpenAI)
+
+In your Codex project, create or edit `.codex/config.toml`:
+
+```toml
+[mcp_servers.winui]
+command = "uvx"
+args = ["winui-mcp-server"]
 ```
 
-## 已知限制
+Restart Codex to pick up the new server.
 
-- 该修复只规避桌面根枚举；若直接操作一个 UIA provider 本身无响应的应用窗口，速度仍取决于该应用。
-- 自绘 UI 应用（UIA 树几乎为空）仍需截图 + 坐标点击，本修复不涉及。
+---
+
+### Cline (VS Code Extension)
+
+1. Open VS Code with the Cline extension installed.
+2. Open Cline's MCP settings (gear icon in the Cline panel).
+3. Add a new MCP server with the following configuration:
+
+```json
+{
+  "mcpServers": {
+    "winui": {
+      "command": "uvx",
+      "args": ["winui-mcp-server"],
+      "disabled": false
+    }
+  }
+}
+```
+
+Alternatively, edit the Cline MCP settings file directly at:
+- **Windows**: `%APPDATA%/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json`
+- **macOS**: `~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json`
+
+---
+
+### OpenCode
+
+Edit `~/.opencode/config.json`:
+
+```json
+{
+  "mcpServers": {
+    "winui": {
+      "command": "uvx",
+      "args": ["winui-mcp-server"]
+    }
+  }
+}
+```
+
+---
+
+### Trae (ByteDance)
+
+1. Open Trae IDE.
+2. Go to **Settings > MCP Servers**.
+3. Add a new server with:
+
+```json
+{
+  "winui": {
+    "command": "uvx",
+    "args": ["winui-mcp-server"]
+  }
+}
+```
+
+Or edit the Trae MCP config file directly (location varies by OS, typically under the Trae user data directory).
+
+---
+
+### Antigravity
+
+Edit your Antigravity MCP configuration file:
+
+```json
+{
+  "mcpServers": {
+    "winui": {
+      "command": "uvx",
+      "args": ["winui-mcp-server"]
+    }
+  }
+}
+```
+
+---
+
+### GitHub Copilot (VS Code)
+
+GitHub Copilot supports MCP in agent mode. Add to your VS Code `settings.json`:
+
+```json
+{
+  "github.copilot.chat.mcp.servers": {
+    "winui": {
+      "command": "uvx",
+      "args": ["winui-mcp-server"]
+    }
+  }
+}
+```
+
+Or use the VS Code settings UI: search for `github.copilot.chat.mcp.servers` and add the server entry.
+
+> **Note:** MCP support in GitHub Copilot requires VS Code 1.99+ and Copilot Chat in agent mode.
+
+---
+
+### Qoder
+
+Edit your Qoder MCP settings:
+
+```json
+{
+  "mcpServers": {
+    "winui": {
+      "command": "uvx",
+      "args": ["winui-mcp-server"]
+    }
+  }
+}
+```
+
+---
+
+### CodeBuddy
+
+Edit your CodeBuddy MCP configuration:
+
+```json
+{
+  "mcpServers": {
+    "winui": {
+      "command": "uvx",
+      "args": ["winui-mcp-server"]
+    }
+  }
+}
+```
+
+---
+
+### Cursor
+
+Edit `.cursor/mcp.json` in your project or `~/.cursor/mcp.json` globally:
+
+```json
+{
+  "mcpServers": {
+    "winui": {
+      "command": "uvx",
+      "args": ["winui-mcp-server"]
+    }
+  }
+}
+```
+
+---
+
+### Windsurf
+
+Edit `~/.codeium/windsurf/mcp_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "winui": {
+      "command": "uvx",
+      "args": ["winui-mcp-server"]
+    }
+  }
+}
+```
+
+---
+
+### Any MCP Client (Generic)
+
+This server uses **stdio** transport and follows the standard MCP protocol. For any client that supports MCP:
+
+| Property | Value |
+|----------|-------|
+| Transport | `stdio` |
+| Command | `uvx` |
+| Args | `["winui-mcp-server"]` |
+| Server name | `winui` |
+
+## Available Tools (26)
+
+| Category | Tool | Description |
+|----------|------|-------------|
+| **Window** | `list_windows` | List all top-level windows on the desktop |
+| | `get_window_state` | Get window position, size, minimized state |
+| | `focus_window` | Bring a window to the foreground |
+| | `reset_driver` | Clear cached window bindings |
+| **Discovery** | `discover` | Explore a bounded compact UIA tree (default depth 2) |
+| | `describe` | List direct children with class, name, patterns |
+| | `dump_tree` | Bounded detailed UIA tree dump (default depth 4) |
+| | `ocr_scan` | OCR visible text and bind it to UIA tree nodes |
+| | `get_control_rect` | Get bounding rectangle of a control |
+| | `find_control` | Find a bounded page of controls by name/class |
+| **Mouse** | `click` | Click a control by ref, name, or class |
+| | `double_click` | Double-click a control by ref, name, or class |
+| | `right_click` | Right-click a control by ref, name, or class |
+| | `hover` | Hover over a control by ref, name, or class |
+| **Scroll** | `scroll_up` | Scroll up on a control or window |
+| | `scroll_down` | Scroll down on a control or window |
+| **Keyboard** | `send_key` | Send a single key press |
+| | `send_hotkey` | Send a key combination (e.g. Ctrl+c) |
+| | `long_press_key` | Hold a key for a duration |
+| | `type_text` | Type text into a control |
+| **Value** | `get_value` | Read value of an edit/spinbox (ValuePattern) |
+| | `get_text` | Read Name text of a control (labels, buttons) |
+| | `set_value` | Set value of an edit/spinbox |
+| | `toggle` | Toggle a checkbox/switch (force on/off or flip) |
+| | `combo_select` | Select an item from a combobox |
+| **Wait** | `wait_for` | Wait for a control to appear or disappear |
+
+### Tool Notes
+
+- **`get_value` vs `get_text`**: `get_value` reads from input fields / spinboxes that support ValuePattern. `get_text` reads the Name property of any control (labels, buttons, headers). Use `get_text` for static text, `get_value` for editable fields.
+
+- **`discover` vs `dump_tree`**: `discover` shows a summary (class, name, type) at shallow depth — good for quick exploration. `dump_tree` goes deeper and includes rect, patterns, and visibility info — use when you need the full picture.
+
+- **`ocr_scan`**: captures the window, runs the bundled PP-OCRv6 tiny detector/recognizer, and binds each OCR line to the smallest visible UIA control containing it. Each node gains `ref`, `uia_text`, `ocr_text`, `ocr_confidence`, `effective_text`, and `text_source`. Pass a node `ref` to `click`, `double_click`, `right_click`, or `hover` to operate that exact control even when its accessible Name is empty. Re-run `ocr_scan` after the UI structure changes.
+
+- **`toggle`**: Pass `enable=true` to force checked, `enable=false` to force unchecked. Omit `enable` to flip the current state.
+
+- **`find_control` vs `click`**: `find_control` searches and returns info without clicking. Use it to check if a control exists or inspect multiple matches before deciding which to interact with.
+
+- **`wait_for`**: Polls until a control appears or disappears. Useful for loading screens, async dialogs, or waiting for a spinner to go away. Default timeout is 10 seconds.
+
+- **`type_text`**: If you specify a `name` or `control_class`, it types into that control. If you omit both, it types into whatever is currently focused.
+
+## Usage Examples
+
+### With an AI Agent (natural language)
+
+After installing the MCP server, just ask your agent:
+
+- "List all open windows on my desktop"
+- "Click the Save button in Notepad"
+- "Type 'Hello World' into the search box in my app"
+- "Toggle the Dark Mode checkbox in Settings"
+- "Wait for the loading spinner to disappear"
+- "Read the text of the status label"
+- "OCR this window, find the button that says Save, and click it"
+
+### CLI (direct usage)
+
+```bash
+# List all windows
+uv run python cli_gateway.py list-windows
+
+# Explore Notepad's UI
+uv run python cli_gateway.py --window "Notepad" describe
+uv run python cli_gateway.py --window "Notepad" dump-tree --depth 3
+
+# OCR and bind visible text to controls, then act by the returned ref
+uv run python cli_gateway.py --window "MyApp" ocr-scan --depth 5 --max-nodes 500
+uv run python cli_gateway.py --window "MyApp" click --ref "0.3.2.1"
+
+# Find controls without clicking
+uv run python cli_gateway.py --window "Notepad" find --name "Save"
+
+# Interact
+uv run python cli_gateway.py --window "Notepad" click --name "Save"
+uv run python cli_gateway.py --window "Notepad" type --text "Hello World"
+uv run python cli_gateway.py --window "Notepad" hotkey --keys "Ctrl+s"
+
+# Read text from a label
+uv run python cli_gateway.py --window "Notepad" get-text --name "Status"
+
+# Wait for a control
+uv run python cli_gateway.py --window "MyApp" wait-for --name "Loading" --timeout 15 --disappear
+
+# Focus a window
+uv run python cli_gateway.py --window "Notepad" focus
+
+# Launch Accessibility Insights for visual inspection
+uv run python cli_gateway.py inspect
+```
+
+### Python Script (multi-step workflows)
+
+```python
+from winui_mcp.driver import AppDriver
+from winui_mcp import skills_library as sk
+
+driver = AppDriver(window_title="Notepad")
+
+# Discover controls
+tree = sk.discover_ui(driver, max_depth=3)
+
+# OCR and bind visible labels to UIA nodes
+ocr_result = sk.ocr_scan(driver, max_depth=5, max_nodes=500)
+# Inspect tree nodes for effective_text/ocr_text, then act by ref:
+# sk.click_ref(driver, "0.3.2.1")
+
+# Find without clicking
+result = sk.find_control(driver, name="Save")
+
+# Click and type
+sk.click_by_name(driver, "Edit")
+sk.type_in(driver, "Hello from Python!")
+sk.send_hotkey(driver, "Ctrl+s")
+
+# Wait for confirmation dialog
+sk.wait_for_control(driver, name="Save As", timeout=5)
+```
+
+## Architecture
+
+```
+winui_mcp/
+  mcp_server.py        MCP server — exposes all skills as MCP tools
+  cli_gateway.py       CLI interface — single-command automation
+  driver.py            Core UIA engine — window binding, refs, element resolution
+  skills_library.py    Skill primitives — click, type, OCR discovery, wait, find, etc.
+  capture.py           GDI window capture to OpenCV images
+  ocr.py               PP-OCRv6 ONNX detector/recognizer pipeline
+  ocr_pipeline.py      Spatial binding of OCR lines to UIA controls
+  config.py            Runtime paths and bundled model discovery
+  models/PP-OCRv6/     Bundled tiny detector, recognizer, and vocabulary
+pyproject.toml         Package metadata and dependencies
+```
+
+## License
+
+MIT
