@@ -1,0 +1,261 @@
+diff --git a/winui_mcp/driver.py b/winui_mcp/driver.py
+index ac93081..63cdb3c 100644
+--- a/winui_mcp/driver.py
++++ b/winui_mcp/driver.py
+@@ -49,6 +49,56 @@ _user32.keybd_event.argtypes = [
+ ]
+ _user32.keybd_event.restype = None
+ 
++_EnumWindowsProc = ctypes.WINFUNCTYPE(
++    ctypes.wintypes.BOOL, ctypes.wintypes.HWND, ctypes.wintypes.LPARAM
++)
++_user32.EnumWindows.argtypes = [_EnumWindowsProc, ctypes.wintypes.LPARAM]
++_user32.EnumWindows.restype = ctypes.wintypes.BOOL
++_user32.GetWindowTextW.argtypes = [
++    ctypes.wintypes.HWND, ctypes.wintypes.LPWSTR, ctypes.c_int
++]
++_user32.GetWindowTextW.restype = ctypes.c_int
++_user32.GetClassNameW.argtypes = [
++    ctypes.wintypes.HWND, ctypes.wintypes.LPWSTR, ctypes.c_int
++]
++_user32.GetClassNameW.restype = ctypes.c_int
++_user32.IsWindowVisible.argtypes = [ctypes.wintypes.HWND]
++_user32.IsWindowVisible.restype = ctypes.wintypes.BOOL
++_user32.GetForegroundWindow.argtypes = []
++_user32.GetForegroundWindow.restype = ctypes.wintypes.HWND
++
++
++def _enum_top_level_windows(visible_first: bool = False) -> list:
++    """Enumerate top-level windows via Win32 EnumWindows.
++
++    UIA desktop-root traversal (GetRootControl().GetChildren()) can stall for
++    minutes if any application's UIA provider is unresponsive. Window
++    discovery therefore uses Win32 and binds UIA per-HWND on demand.
++    """
++    items = []
++
++    def _callback(hwnd, _lparam):
++        try:
++            title_buf = ctypes.create_unicode_buffer(512)
++            _user32.GetWindowTextW(hwnd, title_buf, 512)
++            class_buf = ctypes.create_unicode_buffer(256)
++            _user32.GetClassNameW(hwnd, class_buf, 256)
++            items.append({
++                "hwnd": int(hwnd),
++                "title": title_buf.value,
++                "class": class_buf.value,
++                "pid": _get_pid_from_hwnd(hwnd),
++                "visible": bool(_user32.IsWindowVisible(hwnd)),
++            })
++        except Exception:
++            pass
++        return True
++
++    _user32.EnumWindows(_EnumWindowsProc(_callback), 0)
++    if visible_first:
++        items.sort(key=lambda it: not it["visible"])
++    return items
++
+ 
+ def _get_class_name(control: auto.Control) -> str:
+     try:
+@@ -111,35 +161,42 @@ def _get_control_pid(control: auto.Control) -> int:
+ def _find_window_by_title(title: str, class_name: str = None,
+                           timeout: float = 5, fuzzy: bool = True) -> auto.WindowControl:
+     """
+-    Find a window by title.
+-    1. Try exact match via uiautomation Name=
+-    2. If fuzzy=True, fall back to substring match on all top-level windows
++    Find a window by title using Win32 enumeration + per-HWND UIA binding.
++    1. Try exact title/class match
++    2. If fuzzy=True, fall back to substring match on top-level windows
+     """
+-    # Exact match
+-    kwargs = {"searchDepth": 1, "Name": title}
+-    if class_name:
+-        kwargs["ClassName"] = class_name
+-    window = auto.WindowControl(**kwargs)
+-    if window.Exists(maxSearchSeconds=timeout):
+-        return window
++    deadline = time.time() + timeout
++    title_lower = title.lower()
++    matched = None
++    while True:
++        partial = None
++        for info in _enum_top_level_windows(visible_first=True):
++            if class_name and info["class"] != class_name:
++                continue
++            win_title = info["title"]
++            if win_title == title:
++                matched = info
++                break
++            if (fuzzy and partial is None and win_title
++                    and title_lower in win_title.lower()):
++                partial = info
++        if matched is None:
++            matched = partial
++        if matched is not None:
++            break
++        if time.time() >= deadline:
++            break
++        time.sleep(0.2)
++
++    if matched is not None:
++        ctrl = auto.ControlFromHandle(matched["hwnd"])
++        if ctrl is not None:
++            return ctrl
+ 
+     if not fuzzy:
+         raise RuntimeError(
+             f"Window with exact title '{title}' not found within {timeout}s."
+         )
+-
+-    # Fuzzy: substring match on all top-level windows
+-    title_lower = title.lower()
+-    for ctrl in auto.GetRootControl().GetChildren():
+-        if ctrl.ControlTypeName != "WindowControl":
+-            continue
+-        name = _get_name(ctrl)
+-        if name and title_lower in name.lower():
+-            if class_name:
+-                if _get_class_name(ctrl) != class_name:
+-                    continue
+-            return ctrl
+-
+     raise RuntimeError(
+         f"Window matching '{title}' not found (tried exact + fuzzy). "
+         "Is the application running?"
+@@ -148,25 +205,25 @@ def _find_window_by_title(title: str, class_name: str = None,
+ 
+ def _find_window_by_process(process_name: str, timeout: float = 5) -> auto.WindowControl:
+     """Find the first visible top-level window belonging to a process name."""
+-    import time as _time
+-    deadline = _time.time() + timeout
++    deadline = time.time() + timeout
+     proc_lower = process_name.lower()
+     if not proc_lower.endswith(".exe"):
+         proc_lower += ".exe"
+ 
+-    while _time.time() < deadline:
+-        for ctrl in auto.GetRootControl().GetChildren():
+-            if ctrl.ControlTypeName != "WindowControl":
+-                continue
++    while time.time() < deadline:
++        windows = _enum_top_level_windows(visible_first=True)
++        visible = [w for w in windows if w["visible"]]
++        ordered = visible + [w for w in windows if not w["visible"]]
++        for info in ordered:
+             try:
+-                hwnd = ctrl.NativeWindowHandle
+-                pid = _get_pid_from_hwnd(hwnd)
+-                pname = _get_process_name(pid)
++                pname = _get_process_name(info["pid"])
+                 if pname and pname.lower() == proc_lower:
+-                    return ctrl
++                    ctrl = auto.ControlFromHandle(info["hwnd"])
++                    if ctrl is not None:
++                        return ctrl
+             except Exception:
+                 continue
+-        _time.sleep(0.5)
++        time.sleep(0.2)
+ 
+     raise RuntimeError(
+         f"No window found for process '{process_name}' within {timeout}s. "
+@@ -433,41 +490,38 @@ class AppDriver:
+         return (self._pid, self._hwnd)
+ 
+     def get_search_roots(self) -> list:
+-        """Return the main window and all same-process top-level surfaces."""
++        """Return the main window and all same-process visible top-level surfaces."""
+         main = self.window
+         if not self._pid:
+             self._pid = _get_control_pid(main)
+         roots = [main]
+         seen = {_get_native_handle(main)}
+         try:
+-            top_level = auto.GetRootControl().GetChildren()
+-        except Exception:
+-            return roots
+-
+-        for control in top_level:
+-            try:
+-                if control.ControlTypeName != "WindowControl":
++            for info in _enum_top_level_windows():
++                if not info["visible"]:
+                     continue
+-                handle = _get_native_handle(control)
++                handle = info["hwnd"]
+                 if not handle or handle in seen:
+                     continue
+-                if _get_pid_from_hwnd(handle) != self._pid:
++                if info["pid"] != self._pid:
++                    continue
++                control = auto.ControlFromHandle(handle)
++                if control is None:
+                     continue
+                 roots.append(control)
+                 seen.add(handle)
+-            except Exception:
+-                continue
++        except Exception:
++            return roots
+         return roots
+ 
+     def get_foreground_window(self):
+         """Return the current foreground top-level window when it belongs to this app."""
+         try:
+-            foreground = auto.GetForegroundControl()
+-            if foreground is None:
++            hwnd = _user32.GetForegroundWindow()
++            if not hwnd:
+                 return None
+-            top_level = foreground.GetTopLevelControl() or foreground
+-            if _get_control_pid(top_level) == self._pid:
+-                return top_level
++            if _get_pid_from_hwnd(hwnd) == self._pid:
++                return auto.ControlFromHandle(hwnd)
+         except Exception:
+             pass
+         return None
+diff --git a/winui_mcp/skills_library.py b/winui_mcp/skills_library.py
+index dca50a7..6feeb80 100644
+--- a/winui_mcp/skills_library.py
++++ b/winui_mcp/skills_library.py
+@@ -837,15 +837,29 @@ def long_press_key(driver: AppDriver, key: str, duration: float = 1.0) -> dict:
+ 
+ 
+ def list_windows(driver: AppDriver) -> dict:
+-    """List all top-level windows on the desktop."""
++    """List all top-level windows on the desktop.
++
++    Uses Win32 EnumWindows metadata instead of UIA desktop-root traversal so a
++    stuck third-party UIA provider cannot block window listing.
++    """
+     try:
+-        import uiautomation as auto
++        from .driver import _enum_top_level_windows, _get_process_name
+         windows = []
+-        for ctrl in auto.GetRootControl().GetChildren():
+-            if ctrl.ControlTypeName == "WindowControl":
+-                info = driver._get_control_info(ctrl)
+-                info["handle"] = ctrl.NativeWindowHandle
+-                windows.append(info)
++        for info in _enum_top_level_windows():
++            if not info["visible"]:
++                continue
++            title = info["title"]
++            windows.append({
++                "class": info["class"],
++                "name": title,
++                "title": title,
++                "auto_id": "",
++                "control_type": "WindowControl",
++                "visible": True,
++                "handle": info["hwnd"],
++                "pid": info["pid"],
++                "process_name": _get_process_name(info["pid"]),
++            })
+         return _ok(f"Found {len(windows)} windows", {"windows": windows})
+     except Exception as e:
+         return _fail(f"Failed to list windows: {e}")
